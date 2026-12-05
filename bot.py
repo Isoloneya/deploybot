@@ -26,6 +26,16 @@ class GitHub:
         response.raise_for_status()
         return response.json()["workflow_runs"]
 
+    def jobs(self, repo, run_id, attempt):
+        response = self.session.get(
+            f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+            headers=self.headers,
+            params={"per_page": 100},
+            timeout=15,
+        )
+        response.raise_for_status()
+        return response.json()["jobs"]
+
 
 class Telegram:
     def __init__(self, token, session=None):
@@ -39,7 +49,12 @@ class Telegram:
         return response.json()["result"]
 
     def send(self, chat_id, text):
-        self.call("sendMessage", chat_id=chat_id, text=text)
+        self.call(
+            "sendMessage",
+            chat_id=chat_id,
+            text=text[:4096],
+            link_preview_options={"is_disabled": True},
+        )
 
     def updates(self, offset, wait):
         response = self.session.post(
@@ -56,14 +71,38 @@ def run_key(run):
     return f"{run['id']}:{run.get('run_attempt', 1)}"
 
 
-def format_run(repo, run):
+def failed_steps(jobs):
+    lines = []
+    for job in jobs:
+        if job["conclusion"] != "failure":
+            continue
+        lines.append(f"Впала задача: {job['name']}")
+        lines.extend(
+            f"Крок: {step['name']}"
+            for step in job.get("steps", [])
+            if step["conclusion"] == "failure"
+        )
+    return lines
+
+
+def format_run(repo, run, details=()):
     icon = {"success": "✅", "failure": "❌", "cancelled": "⚪"}.get(run["conclusion"], "⚠️")
-    return (
-        f"{icon} {repo}: {run['name']}\n"
-        f"Гілка: {run['head_branch']}\n"
-        f"Результат: {run['conclusion']}\n"
-        f"{run['html_url']}"
+    return "\n".join(
+        [
+            f"{icon} {repo}: {run['name']}",
+            f"Гілка: {run['head_branch']}",
+            f"Результат: {run['conclusion']}",
+            *details,
+            run["html_url"],
+        ]
     )
+
+
+def describe_error(error):
+    if isinstance(error, requests.RequestException):
+        status = getattr(error.response, "status_code", "")
+        return f"{type(error).__name__} {status}".strip()
+    return str(error)
 
 
 class Bot:
@@ -81,6 +120,15 @@ class Bot:
         temp.write_text(json.dumps(self.state))
         temp.replace(self.state_path)
 
+    def describe(self, repo, run):
+        details = []
+        if run["conclusion"] == "failure":
+            try:
+                details = failed_steps(self.github.jobs(repo, run["id"], run.get("run_attempt", 1)))
+            except requests.RequestException as error:
+                log.warning("%s: %s", repo, describe_error(error))
+        return format_run(repo, run, details)
+
     def check_repo(self, repo):
         runs = self.github.completed_runs(repo)
         if repo not in self.state:
@@ -92,7 +140,7 @@ class Bot:
             key = run_key(run)
             if key in self.state[repo]:
                 continue
-            self.telegram.send(self.chat_id, format_run(repo, run))
+            self.telegram.send(self.chat_id, self.describe(repo, run))
             self.state[repo] = (self.state[repo] + [key])[-200:]
             self.save()
             sent += 1
@@ -103,7 +151,7 @@ class Bot:
             try:
                 self.check_repo(repo)
             except Exception as error:
-                log.warning("%s: %s", repo, type(error).__name__ if isinstance(error, requests.RequestException) else error)
+                log.warning("%s: %s", repo, describe_error(error))
 
     def reply_to(self, text):
         command = text.split()[0].split("@")[0] if text.strip() else ""
@@ -116,7 +164,7 @@ class Bot:
             for repo in self.repos:
                 try:
                     runs = self.github.completed_runs(repo)
-                    lines.append(format_run(repo, runs[0]) if runs else f"{repo}: запусків немає")
+                    lines.append(self.describe(repo, runs[0]) if runs else f"{repo}: запусків немає")
                 except requests.RequestException:
                     lines.append(f"{repo}: GitHub недоступний")
             return "\n\n".join(lines)
@@ -128,7 +176,7 @@ class Bot:
             return
         reply = self.reply_to(message.get("text", ""))
         if reply:
-            self.telegram.send(self.chat_id, reply[:4096])
+            self.telegram.send(self.chat_id, reply)
 
 
 def main():
